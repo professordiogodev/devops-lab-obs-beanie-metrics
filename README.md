@@ -10,7 +10,7 @@
 
 1. **Fork** this repository to your own GitHub account (button at the top right).
 2. Clone **your fork** in your Ubuntu environment (WSL on Windows, your OrbStack machine on Mac).
-3. Read the lab below (the same text is in [`LAB.md`](LAB.md)) and follow the mission.
+3. Read the lab below (the same text is in [`LAB.md`](LAB.md)) and follow the mission. A word in angle brackets in a command, like `<handle>` or `<id>`, is a placeholder: replace it, brackets included, with your own value.
 4. Answer the questions in [`SUBMISSION.md`](SUBMISSION.md). Where a question asks for output, paste it in a code block. No screenshots needed.
 5. Commit and push. Open the **Actions** tab of your fork (click *I understand my workflows, go ahead and enable them* the first time). The **Lab check** shows what is still missing.
 6. When the check is green, **submit the URL of your fork** in the course platform.
@@ -22,7 +22,7 @@
 
 ## 🎬 The situation
 
-<p align="center"><img src="assets/gifs/situation.gif" width="300" alt="Prometheus scrapes gateway, orders and payments every 15 seconds and draws a rate graph from the samples"></p>
+<p align="center"><img src="assets/gifs/situation.gif?v=9c50d574" width="300" alt="Prometheus scrapes gateway, orders and payments every 15 seconds and draws a rate graph from the samples"></p>
 
 *Beanie Field Notes, issue 3: "What did we know, and when?" A short, practical newsletter from the people who keep the coffee ordering alive.*
 
@@ -69,7 +69,7 @@ curl -s localhost:8000/metrics | grep -E '^beanie_http_requests_total' | head -5
 
 ## Part 1 - The monitoring stack
 
-<p align="center"><img src="assets/gifs/recon.gif" width="640" alt="Terminal recording: starting Beanie, reading the menu and the first request counters from the gateway metrics endpoint"></p>
+<p align="center"><img src="assets/gifs/recon.gif?v=3d92876d" width="640" alt="Terminal recording: starting Beanie, reading the menu and the first request counters from the gateway metrics endpoint"></p>
 
 Write `compose.monitoring.yaml` (the comments say exactly what). Start both files together:
 
@@ -77,6 +77,48 @@ Write `compose.monitoring.yaml` (the comments say exactly what). Start both file
 docker compose -f compose.beanie.yaml -f compose.monitoring.yaml up -d
 docker compose -f compose.beanie.yaml -f compose.monitoring.yaml ps
 ```
+
+<details>
+<summary>Show two of the four services (Prometheus and Grafana); the host-level ones follow the comments in the file</summary>
+
+Everything goes under one top-level `services:` key, and the named volumes under `volumes:`. Paths on the left of a `:` are on your machine, on the right inside the container; `:ro` means read-only:
+
+```yaml
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle        # allows the reload with curl -X POST .../-/reload
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: beanie-lab
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+  # node-exporter and cadvisor: yours (see the comments in the file for the mounts and flags)
+
+volumes:
+  prometheus-data:
+  grafana-data:
+```
+
+Because `compose.beanie.yaml` is loaded as well, the services of both files share one network: Prometheus reaches the Beanie containers by their service names (`gateway`, `menu`, ...).
+
+</details>
 
 Two of the services need to look at the **host** rather than at their own container: node-exporter reads the host's `/proc` and `/sys` (hence `pid: host` and the read-only mount of `/`), and cAdvisor reads the container runtime's files. That is the price of seeing the machine, and it is why such agents are a security decision.
 
@@ -88,6 +130,35 @@ Two of the services need to look at the **host** rather than at their own contai
 ## Part 2 - Prometheus: scrape the three layers
 
 Write `prometheus/prometheus.yml` (see its comments): four jobs, `beanie` with `honor_labels: true`. Reload it without restarting (`curl -X POST localhost:9090/-/reload`) and open http://localhost:9090/targets.
+
+<details>
+<summary>Show the shape of <code>prometheus.yml</code> (two jobs written, you add the other two)</summary>
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: beanie
+    honor_labels: true               # keep the `service` label Beanie sets itself
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["gateway:8000", "menu:8001", "orders:8002", "payments:8003", "notifications:8004"]
+
+  # job node (node-exporter:9100) and job cadvisor (cadvisor:8080): yours
+```
+
+Check the file before reloading: `docker compose -f compose.beanie.yaml -f compose.monitoring.yaml exec prometheus promtool check config /etc/prometheus/prometheus.yml`.
+
+</details>
 
 Then answer these with PromQL in the Prometheus UI. Keep the queries for your submission:
 
@@ -106,6 +177,37 @@ Then answer these with PromQL in the Prometheus UI. Keep the queries for your su
 
 Grafana's data sources and dashboards can be created by clicking, and then they live only in a volume. Run `docker compose down -v` and they are gone. Instead, **provision** them: write `grafana/provisioning/datasources/prometheus.yml` and `grafana/provisioning/dashboards/beanie.yml` (see the comments), restart Grafana, log in at http://localhost:3000 as `admin` / `beanie-lab`, and check that the data source exists and is **read-only**.
 
+<details>
+<summary>Show the two provisioning files</summary>
+
+`grafana/provisioning/datasources/prometheus.yml`:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090      # the container name, not localhost
+    isDefault: true
+    editable: false
+```
+
+`grafana/provisioning/dashboards/beanie.yml`:
+
+```yaml
+apiVersion: 1
+providers:
+  - name: beanie
+    folder: Beanie
+    type: file
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/dashboards     # where compose mounted ./grafana/dashboards
+```
+
+</details>
+
 Build a dashboard with at least five panels (rate, 5xx ratio, p95 latency, host CPU busy, memory per container) in the UI, then **export it as JSON** to `grafana/dashboards/beanie.json` and restart Grafana: it must appear by itself.
 
 <p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
@@ -117,6 +219,31 @@ Write `prometheus/rules.yml`:
 - a **recording rule** `beanie:gateway_error_ratio:rate5m`;
 - the alert `BeanieTargetDown` (`up{job="beanie"} == 0` for 30 seconds), a cause-based alert;
 - the alert `BeanieHighErrorRate` (the recorded ratio above 5% for one minute), a symptom-based alert.
+
+<details>
+<summary>Show the shape of <code>rules.yml</code></summary>
+
+A file holds **groups**; a group holds **rules**: a `record:` rule stores the result of an expression under a new name, an `alert:` rule fires when its expression has been true for the `for:` time:
+
+```yaml
+groups:
+  - name: beanie
+    rules:
+      - record: beanie:gateway_error_ratio:rate5m
+        expr: 5xx requests per second divided by all requests per second, for the gateway, over 5 minutes
+      - alert: BeanieTargetDown
+        expr: up{job="beanie"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+      # BeanieHighErrorRate: the recorded series above 0.05 for 1m, same labels and an annotation
+```
+
+Check it before reloading: `docker compose -f compose.beanie.yaml -f compose.monitoring.yaml exec prometheus promtool check rules /etc/prometheus/rules.yml`.
+
+</details>
 
 Reload Prometheus and look at **Alerts**. Both should be `inactive`.
 
@@ -141,7 +268,7 @@ Watch the 5xx panel and the second alert. Set the error rate back to 0.
 
 ## Part 6 - Prove it
 
-<p align="center"><img src="assets/gifs/verify.gif" width="640" alt="Terminal recording: verify.sh ending with ALL CHECKS PASSED 16 of 16"></p>
+<p align="center"><img src="assets/gifs/verify.gif?v=765ab8c6" width="640" alt="Terminal recording: verify.sh ending with ALL CHECKS PASSED 16 of 16"></p>
 
 ```bash
 ./verify.sh
@@ -164,7 +291,7 @@ It reads Prometheus and Grafana through their APIs, checks that the data source 
 <!-- teardown:start (generated by labs.py, do not edit) -->
 ## Tear down (mandatory)
 
-<p align="center"><img src="assets/gifs/teardown.gif" width="640" alt="Terminal recording: teardown.sh then verify-teardown.sh ending with TEARDOWN VERIFIED 5 of 5"></p>
+<p align="center"><img src="assets/gifs/teardown.gif?v=a9faf6cc" width="640" alt="Terminal recording: teardown.sh then verify-teardown.sh ending with TEARDOWN VERIFIED 5 of 5"></p>
 
 Resources left behind cost money, keep doors open and pollute the next lab. Removing what you created is part of the job, so it is part of the submission: **you must prove it is gone**.
 

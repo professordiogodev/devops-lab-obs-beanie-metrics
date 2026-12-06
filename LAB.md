@@ -52,6 +52,48 @@ docker compose -f compose.beanie.yaml -f compose.monitoring.yaml up -d
 docker compose -f compose.beanie.yaml -f compose.monitoring.yaml ps
 ```
 
+<details>
+<summary>Show two of the four services (Prometheus and Grafana); the host-level ones follow the comments in the file</summary>
+
+Everything goes under one top-level `services:` key, and the named volumes under `volumes:`. Paths on the left of a `:` are on your machine, on the right inside the container; `:ro` means read-only:
+
+```yaml
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle        # allows the reload with curl -X POST .../-/reload
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: beanie-lab
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+  # node-exporter and cadvisor: yours (see the comments in the file for the mounts and flags)
+
+volumes:
+  prometheus-data:
+  grafana-data:
+```
+
+Because `compose.beanie.yaml` is loaded as well, the services of both files share one network: Prometheus reaches the Beanie containers by their service names (`gateway`, `menu`, ...).
+
+</details>
+
 Two of the services need to look at the **host** rather than at their own container: node-exporter reads the host's `/proc` and `/sys` (hence `pid: host` and the read-only mount of `/`), and cAdvisor reads the container runtime's files. That is the price of seeing the machine, and it is why such agents are a security decision.
 
 > **Predict** On Docker Desktop for Mac or Windows the "host" that node-exporter sees is a small Linux virtual machine, not your laptop. What does that do to the numbers? Which of the three layers is not affected?
@@ -61,6 +103,35 @@ Two of the services need to look at the **host** rather than at their own contai
 ## Part 2 - Prometheus: scrape the three layers
 
 Write `prometheus/prometheus.yml` (see its comments): four jobs, `beanie` with `honor_labels: true`. Reload it without restarting (`curl -X POST localhost:9090/-/reload`) and open http://localhost:9090/targets.
+
+<details>
+<summary>Show the shape of <code>prometheus.yml</code> (two jobs written, you add the other two)</summary>
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: beanie
+    honor_labels: true               # keep the `service` label Beanie sets itself
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["gateway:8000", "menu:8001", "orders:8002", "payments:8003", "notifications:8004"]
+
+  # job node (node-exporter:9100) and job cadvisor (cadvisor:8080): yours
+```
+
+Check the file before reloading: `docker compose -f compose.beanie.yaml -f compose.monitoring.yaml exec prometheus promtool check config /etc/prometheus/prometheus.yml`.
+
+</details>
 
 Then answer these with PromQL in the Prometheus UI. Keep the queries for your submission:
 
@@ -78,6 +149,37 @@ Then answer these with PromQL in the Prometheus UI. Keep the queries for your su
 
 Grafana's data sources and dashboards can be created by clicking, and then they live only in a volume. Run `docker compose down -v` and they are gone. Instead, **provision** them: write `grafana/provisioning/datasources/prometheus.yml` and `grafana/provisioning/dashboards/beanie.yml` (see the comments), restart Grafana, log in at http://localhost:3000 as `admin` / `beanie-lab`, and check that the data source exists and is **read-only**.
 
+<details>
+<summary>Show the two provisioning files</summary>
+
+`grafana/provisioning/datasources/prometheus.yml`:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090      # the container name, not localhost
+    isDefault: true
+    editable: false
+```
+
+`grafana/provisioning/dashboards/beanie.yml`:
+
+```yaml
+apiVersion: 1
+providers:
+  - name: beanie
+    folder: Beanie
+    type: file
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/dashboards     # where compose mounted ./grafana/dashboards
+```
+
+</details>
+
 Build a dashboard with at least five panels (rate, 5xx ratio, p95 latency, host CPU busy, memory per container) in the UI, then **export it as JSON** to `grafana/dashboards/beanie.json` and restart Grafana: it must appear by itself.
 
 ---
@@ -89,6 +191,31 @@ Write `prometheus/rules.yml`:
 - a **recording rule** `beanie:gateway_error_ratio:rate5m`;
 - the alert `BeanieTargetDown` (`up{job="beanie"} == 0` for 30 seconds), a cause-based alert;
 - the alert `BeanieHighErrorRate` (the recorded ratio above 5% for one minute), a symptom-based alert.
+
+<details>
+<summary>Show the shape of <code>rules.yml</code></summary>
+
+A file holds **groups**; a group holds **rules**: a `record:` rule stores the result of an expression under a new name, an `alert:` rule fires when its expression has been true for the `for:` time:
+
+```yaml
+groups:
+  - name: beanie
+    rules:
+      - record: beanie:gateway_error_ratio:rate5m
+        expr: 5xx requests per second divided by all requests per second, for the gateway, over 5 minutes
+      - alert: BeanieTargetDown
+        expr: up{job="beanie"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+      # BeanieHighErrorRate: the recorded series above 0.05 for 1m, same labels and an annotation
+```
+
+Check it before reloading: `docker compose -f compose.beanie.yaml -f compose.monitoring.yaml exec prometheus promtool check rules /etc/prometheus/rules.yml`.
+
+</details>
 
 Reload Prometheus and look at **Alerts**. Both should be `inactive`.
 
