@@ -60,6 +60,8 @@ curl -s localhost:8000/api/menu
 curl -s localhost:8000/metrics | grep -E '^beanie_http_requests_total' | head -5
 ```
 
+Run it **without** `sudo`.
+
 `compose.beanie.yaml` is provided complete: five containers from one image, a small traffic generator, and the failure injection switched on. Read it. Look at the metric names and their **labels** (`service`, `route`, `status`). A time series is a metric name plus a unique combination of label values.
 
 > [!NOTE]
